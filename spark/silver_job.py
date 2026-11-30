@@ -3,7 +3,9 @@ Silver job. Structured Streaming with trigger(availableNow=True): processes only
 (checkpoint-tracked) and exits; the scheduler loop starts it every 120 s. Safe to rerun.
 
 Per micro-batch: parse -> standardize -> validate -> (rejects saved with reason) -> dedupe (in-batch and
-against existing Silver) -> enrich with nearest Sodir installation -> append to Silver.
+against existing Silver) -> enrich with nearest Sodir installation -> split by meaning into silver_v2/ (clean vessel
+positions, non-vessel stations, suspect fixes, near-installation positions; what Gold reads) -> append to
+silver/positions (all accepted rows, used for deduplication and kept as the full record).
 Quality numbers for every batch are appended to <data_root>/quality/silver_metrics.jsonl.
 """
 import json, os, time
@@ -14,6 +16,7 @@ from pyspark.sql import functions as F
 import observability as obs
 import pipeline_config
 from spark import silver_logic as L
+from spark import silver_tables as T
 from spark.common import load_facilities
 from spark.session import get_spark
 
@@ -53,7 +56,10 @@ def remove_duplicates(flagged, q, job):
 
 
 def enrich_and_write(rows, q, job):
-    """Add the nearest installation (Sodir number, name, distance, inside 500 m) and append to Silver."""
+    """Add the nearest installation (Sodir number, name, distance, inside 500 m), write the split tables that
+    Gold reads, then append to silver/positions. Split first: if the batch fails between the two writes, the retry
+    (deduplicated against silver/positions) writes the split again, so a failure can leave a duplicate that the
+    nightly rebuild removes, never a missing row."""
     cfg = job.cfg
     with obs.span("silver.enrich"):
         out = (L.enrich(rows, job.fac, cfg["near_m"], cfg["at_m"], cfg["stationary_kn"], cfg.get("near_m_onshore"))
@@ -61,9 +67,26 @@ def enrich_and_write(rows, q, job):
         a = out.agg(F.count("*").alias("n"), F.sum(F.col("is_near_installation").cast("int")).alias("near"),
                     F.sum(F.col("is_at_installation").cast("int")).alias("at_zone")).collect()[0]
     q.update(accepted_rows=int(a["n"]), near_installation_rows=int(a["near"] or 0), at_zone_rows=int(a["at_zone"] or 0))
+    write_split(out, q, job)
     with obs.span("silver.write"):
         out.coalesce(1).write.mode("append").partitionBy("dt", "hour").parquet(job.P("silver/positions"))
     return out
+
+
+def write_split(out, q, job):
+    """The batch divided by meaning (spark/silver_tables.split_positions): clean vessel positions, non-vessel
+    stations, suspect fixes and positions near an installation, appended under silver_v2/. Gold reads these.
+    A position spike needs the fixes before and after it, so one at the edge of this 2-minute batch is only caught
+    by the nightly rebuild of whole days (scripts/build_silver_v2.py)."""
+    with obs.span("silver.split"):
+        parts = T.split_positions(out)
+        for name in T.SPLIT_TABLES:
+            df = parts[name].cache()
+            n = df.count()
+            q[f"split_{name}"] = n
+            if n:
+                df.coalesce(1).write.mode("append").partitionBy("dt", "hour").parquet(job.P(f"{T.SPLIT_DIR}/{name}"))
+            df.unpersist()
 
 
 def save_quality(q, batch_id, started, job):

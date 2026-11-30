@@ -1,6 +1,9 @@
 """
-Builds the split Silver tables from the existing Silver positions (read-only), one day at a time, into <root>/silver_v2.
-The live Silver and Gold are not touched. Re-running a day replaces that day's partitions.
+Rebuilds the split Silver tables from Silver positions (read-only), one whole day at a time, into <root>/silver_v2.
+The live Silver job already appends to these tables every 2 minutes (spark.silver_tables.split_positions per batch);
+this rebuild is the correction pass: it sees whole days, so it catches position spikes at the edge of a 2-minute batch
+and removes any duplicate left by a batch that failed half-way. The nightly timer runs it for the last two days.
+Re-running a day replaces that day's partitions. Gold reads these tables (spark/silver_source.py).
 
   positions              clean vessel positions (non-vessel stations and suspect fixes removed)
   non_vessel_positions   aircraft, aids to navigation, beacons, coast stations, buoys and other stations
@@ -61,16 +64,15 @@ def main():
         for c, t in NEEDED.items():
             if c not in d.columns:
                 d = d.withColumn(c, F.lit(None).cast(t))
-        d = T.classify_mmsi(d).persist()
-        non_vessel = d.where(F.col("mmsi_class") != "vessel")
-        flagged = T.flag_suspect(d.where(F.col("mmsi_class") == "vessel")).persist()
-        suspect = flagged.where("suspect_reason IS NOT NULL")
-        pos = flagged.where("suspect_reason IS NULL").drop("suspect_reason", "mmsi_class").persist()
+        d = d.persist()
+        parts = T.split_positions(d)                 # the same function the live Silver job uses per batch
+        pos = parts["positions"].persist()
+        non_vessel, suspect = parts["non_vessel_positions"], parts["suspect_positions"]
 
         write(pos, "positions")
         write(non_vessel, "non_vessel_positions")
         write(suspect, "suspect_positions")
-        write(T.installation_proximity(pos), "position_installation")
+        write(parts["position_installation"], "position_installation")
         T.vessel_static_observations(pos).write.mode("overwrite").parquet(f"{out}/_vessel_obs/dt={day}")
 
         n_in, n_pos, n_nv, n_su = d.count(), pos.count(), non_vessel.count(), suspect.count()
@@ -83,7 +85,7 @@ def main():
         log.write(json.dumps(rec) + "\n")
         log.flush()
         print(json.dumps(rec))
-        for x in (d, flagged, pos):
+        for x in (d, pos):
             x.unpersist()
 
     T.build_vessels(spark.read.parquet(f"{out}/_vessel_obs")).coalesce(1).write.mode("overwrite").parquet(f"{out}/vessel_static")

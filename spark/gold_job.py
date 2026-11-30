@@ -1,5 +1,6 @@
 """
 Gold job: builds consumer tables from Silver and PUBLISHES THEM ONLY IF QUALITY CHECKS PASS.
+Silver input = the split tables (clean vessel positions + aircraft), read only through spark/silver_source.py.
 
   gold/vessel_visits                 one row per vessel visit to an installation, with wait_min and alongside_min
                                                                                         (partitioned by arrival day)
@@ -52,6 +53,7 @@ from pyspark.sql import functions as F
 import observability as obs
 import pipeline_config
 from spark import gold_plan as plan
+from spark import silver_source
 from spark.gold_logic import (build_ais_gaps, build_coverage, build_hourly, build_installations, build_loitering,
                               build_vessel_days, build_vessels, build_visits, build_zone_entries, covered_hours,
                               build_vessel_tracks, conform_installations, duplicate_keys, with_position_flags, flag_censored, flag_facility, flag_ordinary, flag_outage, flag_regular,
@@ -63,7 +65,7 @@ from spark.session import get_spark
 
 PARTITIONED = ("vessel_visits", "installation_activity_hourly", "vessel_days",
                "zone_entries", "loitering_events", "ais_gap_events", "feed_coverage_hourly", "vessel_tracks", "helicopter_landings")
-LAYOUT = "dt-partitioned-v9"      # bump when tables are added or change shape: the next run is then a full rebuild
+LAYOUT = "dt-partitioned-v10"      # bump when tables are added or change shape: the next run is then a full rebuild
 REBUILT_FROM_OPEN_VISITS = {"vessel_visits": "arrival_ts", "zone_entries": "entry_ts", "loitering_events": "start_ts"}
 DIMENSIONS = ("vessels", "installations", "safety_zone_entries",          # rebuilt whole every run
               "standby_gaps", "feed_outage_hours", "dark_detections")
@@ -229,7 +231,7 @@ def plan_days(run):
     P, cfg, full, names_hash = run.P, run.cfg, run.full, run.names_hash
     spark = run.spark
     _sp = obs.start("gold.plan")
-    day_mtimes = plan.silver_day_mtimes(P("silver/positions"))
+    day_mtimes = silver_source.day_mtimes(P)
     if not day_mtimes:
         sys.exit("Gold: no Silver data yet")
     max_dt = max(day_mtimes)
@@ -268,7 +270,7 @@ def read_silver(run):
     P, cfg, full, inst_ref = run.P, run.cfg, run.full, run.inst_ref
     max_dt, open_visits, s_day, spark = run.max_dt, run.open_visits, run.s_day, run.spark
     v_day = run.v_day
-    base = conform_installations(with_position_flags(spark.read.option("mergeSchema", "true").parquet(P("silver/positions"))),
+    base = conform_installations(with_position_flags(silver_source.read_positions(spark, P)),
                                  inst_ref)
     raw = base.where((F.col("dt") >= F.lit(s_day)) & (F.col("dt") <= F.lit(max_dt)))
     if full:      # whole window: Silver already dedupes across batches, so skip the full-table shuffle
