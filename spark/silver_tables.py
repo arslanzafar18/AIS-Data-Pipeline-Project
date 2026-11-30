@@ -93,6 +93,27 @@ def fate_counts(stages: dict) -> DataFrame:
     return reduce(DataFrame.unionByName, parts).groupBy("outcome", "reason").count().orderBy(F.desc("count"))
 
 
+SPLIT_DIR = "silver_v2"
+SPLIT_TABLES = ("positions", "non_vessel_positions", "suspect_positions", "position_installation")
+
+
+def split_positions(silver: DataFrame) -> dict:
+    """Validated, enriched Silver rows divided by meaning. Used by BOTH the live Silver job (every 2-minute batch)
+    and the nightly rebuild (whole days), so the two can never disagree. Returns lazy DataFrames:
+      positions               clean vessel positions, the same columns as the input (what Gold reads for ships)
+      non_vessel_positions    aircraft, aids to navigation, beacons, buoys and other stations (+ mmsi_class)
+      suspect_positions       vessel fixes that are well formed but implausible (+ mmsi_class, suspect_reason)
+      position_installation   clean vessel positions near an installation
+    Every input row lands in exactly one of the first three."""
+    d = classify_mmsi(silver)
+    non_vessel = d.where(F.col("mmsi_class") != "vessel")
+    vessels = flag_suspect(d.where(F.col("mmsi_class") == "vessel"))
+    suspect = vessels.where(F.col("suspect_reason").isNotNull())
+    positions = vessels.where(F.col("suspect_reason").isNull()).drop("suspect_reason", "mmsi_class")
+    return {"positions": positions, "non_vessel_positions": non_vessel, "suspect_positions": suspect,
+            "position_installation": installation_proximity(positions)}
+
+
 def installation_proximity(enriched: DataFrame) -> DataFrame:
     """Sparse table: only positions that are near an installation, with what Gold needs (no join back to positions)."""
     return (enriched.where("is_near_installation")

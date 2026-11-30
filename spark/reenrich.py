@@ -8,6 +8,8 @@ Rows are unchanged; recomputed per row:
 Altitude cannot be recovered here for rows written before Silver kept it (it is only in Bronze); it stays null.
 Day by day (bounded memory). Writes to a SEPARATE folder (default silver/positions_reenriched) and never
 modifies silver/positions. Rerun-safe: each processed day is overwritten in the output.
+Gold reads the split tables, so after swapping the folders rebuild the split for the same days:
+  PYTHONPATH=. python scripts/build_silver_v2.py --root data/prod --from-dt YYYY-MM-DD --to-dt YYYY-MM-DD
 
   APP_ENV=prod PYTHONPATH=. python -m spark.reenrich [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--driver-memory 3g]
 """
